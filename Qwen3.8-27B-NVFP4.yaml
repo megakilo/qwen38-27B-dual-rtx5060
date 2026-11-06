@@ -1,0 +1,98 @@
+services:
+  vllm-qwen38-27b:
+    # Image pinned, for reference and to avoid version drift
+    image: vllm/vllm-openai:v0.33.0
+    # Comment this line out if pulling a new version is required.
+    pull_policy: never
+    container_name: vllm-qwen38-27b
+    restart: unless-stopped
+    ipc: host
+    ports:
+      - 8000:8000
+    volumes:
+      # Qwen 3.8 27B NVFP4 checkpoint, manually downloaded to this folder
+      - /home/steven/Projects/qwen38-27B-dual-rtx5060/gittensor-Qwen3.8-27B-NVFP4:/model
+      # vLLM cache folder, for faster startup
+      - /home/steven/Projects/qwen38-27B-dual-rtx5060/cache/vllm-stock:/root/.cache/vllm
+    environment:
+      - NCCL_P2P_DISABLE=1
+      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+      - VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+      - VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE=67108864
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities:
+                - gpu
+    command:
+      - --model
+      - /model
+      - --served-model-name
+      - vllm-qwen38-27b
+      - --tensor-parallel-size
+      - "2"
+      # --no-enable-flashinfer-autotune is required for vLLM > v0.28.0, as
+      # autotune OOMs. Autotune also requires unassigned VRAM; disabling it
+      # provides the headroom to raise gpu-memory-utilization to 0.95-0.96.
+      - --no-enable-flashinfer-autotune
+      # No P2P on GeForce: let NCCL do the all-reduce (see gotchas)
+      - --disable_custom_all_reduce
+      - --api-key
+      - api-key
+      - --load-format
+      - ipc_cache
+      - --trust-remote-code
+      - --kv-cache-dtype
+      - fp8
+      # 262144 is the project's target, and it FITS on stock fp8:
+      # at gpu-memory-utilization=0.95 with MTP k=4, GPU KV cache size:
+      # 278,927 tokens, maximum concurrency for 262,144 per request: 1.06x
+      - --max-model-len
+      - "262144"
+      # --max-num-seqs 2 since 2026-09-01. Was 1; the comment below is kept
+      # because the reasoning still holds, only the conclusion changed.
+      # OpenCode's main agent IDLES while its subagent runs, so OpenCode is
+      # effectively ONE concurrent request -- but a 2nd request (Open WebUI's
+      # background title generation, or a subagent) used to QUEUE behind a
+      # deep prefill.
+      - --max-num-seqs
+      - "2"
+      # PIECEWISE, not FULL_AND_PIECEWISE: the latter was measured and gave
+      # +2.4% steps/s but no tok/s gain, for 3,197 tokens of pool. See gotchas.
+      - --compilation-config
+      - '{"cudagraph_mode": "PIECEWISE"}'
+      - --mamba-cache-dtype
+      - bfloat16
+      - --mamba-ssm-cache-dtype
+      - bfloat16
+      - --gpu_memory_utilization
+      - "0.95"
+      - --max-num-batched-tokens
+      - "4096"
+      - --enable-prefix-caching
+      - --enable-chunked-prefill
+      # Vision: disable video input, limit image size
+      - --limit-mm-per-prompt
+      - '{"video": 0}'
+      - --mm-processor-kwargs
+      - '{"max_pixels": 1000000}'
+      # MTP k: measured sweep k=0..7 (see README "Choosing k"). 4 is the peak
+      # for prose (~78 t/s) and for mixed prose+JSON (~82 t/s); structured is
+      # ~125 t/s here and would reach ~138 at k=7, at the cost of prose.
+      # Step time is 25.4 ms + 2.37 ms per draft position, so each position
+      # must earn its 2.37 ms in accepted tokens.
+      - --speculative-config
+      - '{"method": "mtp", "num_speculative_tokens": 4}'
+      - --reasoning-parser
+      - qwen3
+      - --tool-call-parser
+      - qwen3_xml
+      - --enable-auto-tool-choice
+      - --default-chat-template-kwargs
+      - '{"preserve_thinking": true}'
+      - --allowed-origins
+      - '["*"]'
+networks: {}
