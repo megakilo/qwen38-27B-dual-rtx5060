@@ -1,17 +1,33 @@
-# Qwen 3.8 27B NVFP4 with FP8 KV cache on vLLM 0.30.0
+# Qwen 3.8 27B on dual RTX 5060 Ti 16GB
 
-**A 27B model with its full 262K context on two midrange 16 GB cards: stock
-vLLM, no patches, 78 tok/s on prose and 125 tok/s on structured output.**
+* **Up to 125 tok/s decode speed**
+* **~475,000 tokens of KV cache** (full 262K context, twice over)
+* **KV offloading: evicted sessions resume in seconds, not minutes**
+* **Stock vLLM, one Compose file, no patches**
 
-- **What:** Qwen 3.8 27B (NVFP4 weights, FP8 KV cache) on 2 × RTX 5060 Ti,
-  tensor parallel, with MTP speculative decoding, on a headless Ubuntu 26.04
-  box.
-- **How:** the official vLLM 0.30.0 Docker image and one Compose file. The full
-  recipe is at the bottom. The tuning that matters is `max-num-batched-tokens
-  4096`, FlashInfer autotune off, and MTP k=4.
-- **Why:** to show that full-context agentic work doesn't need a 5090. It's
-  verified with a 250K needle test, measured against a no-MTP baseline, and
-  comes with the gotchas that cost context or crash the server.
+**For you if** you want long-context agentic or coding work on midrange consumer GPUs.
+**Not for you if** you need to serve many users at once: it's tuned for one user or a few streams.
+
+## Highlights
+
+- **Setup:** two RTX 5060 Ti 16 GB (tensor parallel), Qwen 3.8 27B with NVFP4
+  weights and NVFP4 KV cache, MTP k=4, stock vLLM 0.32.0 in Docker. The full
+  recipe is at the bottom.
+- **Speed:** up to **125 tok/s** on structured output (JSON, code, tool calls),
+  **78 tok/s** on prose, against 42 tok/s with MTP off.
+- **Context:** the full **262K** window, with a **~475K-token** KV cache
+  (about 451K with offload on).
+- **Quality:** NVFP4 KV costs roughly 0.2-0.5 % perplexity and FP8 is
+  indistinguishable from bf16 ([KV quality test](kv-quality-test.md)). The 250K
+  needle test passes.
+- **The tuning that matters:** `max-num-batched-tokens 4096`, FlashInfer
+  autotune off, MTP k=4.
+
+**About the numbers.** Speeds are with fp8 KV on vLLM 0.30.0; NVFP4 KV runs
+within about 5 % of that, and the 2500 MHz clock cap (see [Power](#power)) costs
+roughly 4 % more. The NVFP4, offload and quality results were measured on the
+pre-release 0.32.0 nightly (same code for this feature), not the tagged image.
+Details in [What would make this faster](#what-would-make-this-faster).
 
 ## Contents
 
@@ -23,8 +39,8 @@ vLLM, no patches, 78 tok/s on prose and 125 tok/s on structured output.**
   - [Power](#power) · [Long context: 250K needle test](#long-context-250k-needle-test) · [Time to first token](#time-to-first-token)
 - [What didn't work, and other gotchas](#what-didnt-work-and-other-gotchas) — 8192 batched tokens, TRITON_ATTN, full CUDA graphs, async scheduling
 - [Tips and tricks](#tips-and-tricks) — what each knob does, and how to test a change without fooling yourself
-- [What would make this faster](#what-would-make-this-faster) — fused draft decode, NVFP4 KV, DSpark
-- [vLLM recipe (Docker Compose)](#vllm-recipe-docker-compose) — quick start and the whole config
+- [What would make this faster](#what-would-make-this-faster) — fused draft decode, NVFP4 KV (in 0.32.0, measured on nightly), KV offload to RAM, DSpark
+- [vLLM recipe (Docker Compose)](#vllm-recipe-docker-compose) — quick start and the whole config, with commented-out NVFP4 KV + offload
 
 ## Model
 
@@ -74,10 +90,11 @@ commit itself (see [the recipe](#vllm-recipe-docker-compose)).
 | CPU         | AMD Ryzen 7 9800X3D         |
 | GPUs        | 2 × RTX 5060 Ti 16 GB       |
 | Motherboard | MSI MPG X670E CARBON WIFI   |
-| RAM         | 32 GB DDR5-6000             |
+| RAM         | 64 GB DDR5                  |
 | Storage     | NVMe Gen4                   |
 | PCIe        | Gen5 x8 / x8 (cards are x8 electrically; GPU0 sits in an x16 slot) |
 | GPU power   | Capped at 150 W per card (stock max 198 W) |
+| GPU clock   | Uncapped for the tables below; since 2026-10-14 the rig runs with a 2500 MHz cap (see [Power](#power)) |
 
 ## Software
 
@@ -87,11 +104,11 @@ commit itself (see [the recipe](#vllm-recipe-docker-compose)).
 | Kernel        | 7.0.0-31-generic     |
 | NVIDIA driver | 595.91.07            |
 | CUDA          | 13.2                 |
-| vLLM          | 0.30.0 (official `vllm/vllm-openai:v0.30.0` image, stock, no patches) |
+| vLLM          | 0.32.0 recipe (official `vllm/vllm-openai:v0.32.0` image, stock, no patches); fp8 baseline tables measured on 0.30.0, NVFP4 results on the 0.32.0 nightly |
 
 ## Performance
 
-All runs: vLLM 0.30.0, fp8 KV cache, `max-num-seqs 2`, `max-model-len 262,144`.
+All runs in this section (the fp8 baseline): vLLM 0.30.0, fp8 KV cache, `max-num-seqs 2`, `max-model-len 262,144`.
 
 ### Decode speed
 
@@ -339,6 +356,17 @@ overwhelmingly structured.
 
 ### Power
 
+**Clock cap (added 2026-10-14).** To keep the cards cooler and the fans quieter
+under long prefills, the rig now locks the SM clock to 2500 MHz
+(`nvidia-smi -lgc 300,2500`; 150 W is already the power floor, so the clock is
+the only lever left). It costs speed: about **4 % on decode** (38.7 vs 37.2 ms
+per step) and **5.6 % on prefill** (2,880 vs 3,051 tok/s at a cold 32K), from
+one back-to-back flip of the cap, n=1 each. **The decode, depth, k-sweep, NVFP4
+and 250K needle tables were measured before the cap, uncapped.** In section 2b,
+the restore timings were also taken before the cap, while the 250K needle at
+4.6e9 and 4.9e9 and the concurrent 2 × 200K test were run with it on. Expect roughly 4 % lower decode than the tables on
+the capped rig.
+
 The 150 W cap does not limit decode: the cards draw ~123 W while decoding.
 Decode is limited by memory bandwidth, not compute, so a higher power limit
 buys nothing here.
@@ -370,12 +398,17 @@ Prompts of different lengths, showing how the prefill rate holds up with depth.
 
 ## What didn't work, and other gotchas
 
+**These were all measured with fp8 KV on vLLM 0.30.0**, where the KV pool was
+~279K tokens. Pool sizes and "caps context" effects below are fp8 numbers; with
+NVFP4 KV the pool is ~474K and they have not been re-measured.
+
 - **`--max-num-batched-tokens 8192`.** It makes the vLLM warning about
   speculative decoding and `max_num_scheduled_tokens` go away, but it gives no
   measurable speed gain: TTFT and decode are the same as at 4096. It needs more
-  activation memory, which costs context: at 8192 anything above
-  `gpu-memory-utilization 0.91` OOMs, and 0.91 fits 200K (KV pool 201,562),
-  against 262K at 0.95 with 4096. The
+  activation memory, which costs context: at fp8, anything above
+  `gpu-memory-utilization 0.91` OOMs at 8192, and 0.91 fits 200K (KV pool 201,562),
+  against 262K at 0.95 with 4096. (Not re-measured with NVFP4, whose pool is much
+  larger, so whether the context cap applies there is unknown.) The
   warning says "*may* lead to suboptimal performance", and at `max-num-seqs 2`
   it doesn't: 2 sequences × 7 draft slots is 14 of the 4096 per step.
 - **FlashInfer autotune** OOMs on vLLM versions after 0.28.0. Use
@@ -462,19 +495,21 @@ Prompts of different lengths, showing how the prefill rate holds up with depth.
 
 ## Tips and tricks
 
-**What each knob does, if you change it from this recipe:**
+**What each knob does, if you change it from this recipe.** Effects on the
+KV pool are fp8 numbers (0.30.0) unless marked; the NVFP4 pool is larger.
 
 | Knob | Here | Change it and… |
 |------|------|----------------|
-| `max-num-batched-tokens` | 4096 | 8192 buys no speed and caps context at 200K |
+| `max-num-batched-tokens` | 4096 | 8192 buys no speed; at fp8 it capped context at 200K (not re-measured with NVFP4) |
 | MTP `num_speculative_tokens` | 4 | prose peaks at 4; structured keeps rising to 7; see "Choosing k" |
-| `cudagraph_mode` | PIECEWISE | FULL_AND_PIECEWISE: +2.4 % steps/s, no tok/s gain, −3,197 pool |
-| attention backend | FlashInfer (default) | TRITON_ATTN: −33 % at 32K, −64 % at 131K |
+| `cudagraph_mode` | PIECEWISE | FULL_AND_PIECEWISE: +2.4 % steps/s, no tok/s gain, −3,197 pool (fp8) |
+| attention backend | FlashInfer (default) | TRITON_ATTN: −33 % at 32K, −64 % at 131K (fp8; not tried with NVFP4) |
 | `async-scheduling` | off | no effect at `max-num-seqs 2` |
 | `max-num-seqs` | 2 | higher collapses per-stream rate on these cards (measured outside this repo) |
 | `flashinfer-autotune` | off | on: OOMs on vLLM after 0.28.0 |
-| `gpu-memory-utilization` | 0.95 | above 0.91 OOMs *if* batched tokens is 8192 |
-| `kv-cache-dtype` | fp8 | bf16 roughly doubles KV bytes/token; 262K would not fit |
+| `gpu-memory-utilization` | 0.94 (nvfp4; fp8 ran 0.95) | at fp8, above 0.91 OOMs *if* batched tokens is 8192 |
+| `kv-cache-dtype` | nvfp4 | fp8 (the baseline in the tables): 278,927-token pool instead of 474,032, ~5 % more steps/s; bf16 roughly doubles KV bytes/token vs fp8 and 262K would not fit |
+| KV offload to RAM | off | commented-out block in the recipe; measured with nvfp4 KV, needs 24 GiB RAM |
 
 **Method — how to test a change without fooling yourself:**
 
@@ -535,58 +570,242 @@ would be worth re-running the day FlashInfer declares support. Switching to a
 backend that already has it is not the answer — see TRITON_ATTN under "What
 didn't work".
 
-**2. NVFP4 KV cache for GDN models.** The KV cache is fp8 here, ~16.3 KiB per
-token per GPU. NVFP4 would roughly halve that. Two consequences, both visible in
-the tables above: the pool would grow far past 262K, so several full-context
-sessions could be resident at once; and the step-rate decay at depth would
-shrink, because every decode step re-reads the whole cache (−18 % steps/s at
-131K is *the* reason decode slows down at depth). Not supported for this model's
-GDN layers in vLLM today.
+**2. NVFP4 KV cache for GDN models. NOW IN vLLM 0.32.0 (released 2026-10-18).**
+Everything above is fp8 KV on vLLM 0.30.0, ~16.3 KiB per token per GPU. As of
+[PR #60452](https://github.com/vllm-project/vllm/pull/60452) (merged 2026-10-10,
+"Decode an NVFP4 KV cache with XQA on SM12x") NVFP4 KV decodes through FlashInfer
+XQA on this card family. It is **not in the 0.30.0 image used for the tables
+above**. It is in the tagged
+[v0.32.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.32.0), whose
+notes list it under "Low-precision KV cache everywhere" (#46963 for SM8x/SM12x
+support, #60452 for XQA decode on SM12x).
 
-**3. The DSpark draft head — TRIED 2026-09-23, does not load on vLLM 0.30.0.**
+**Everything measured below was done on the nightly image**
+(`vllm/vllm-openai:nightly`, v0.32.0rc1.dev100, before the release), **not on the
+tagged 0.32.0 image.** The feature is the same code, but I have not re-run these
+tables on the release.
+
+Measured on that nightly with `--kv-cache-dtype nvfp4`,
+`gpu-memory-utilization 0.94`, MTP k=4, `max-num-seqs 2`, `max-model-len 262,144`.
+The fp8 run differs in more than the KV dtype: vLLM 0.30.0 against the nightly,
+NVIDIA driver 595.91.07 against 595.99.02, kernel 7.0.0-31 against -38, and
+utilization 0.95 against 0.94. This is a build comparison, not a controlled
+KV-dtype experiment. The fp8 comparison is the profiler run
+of 2026-09-30 on 0.30.0 (same workload version, k=4); it is **not** the table
+under "Decode speed", which came from an earlier workload.
+
+| | fp8, 0.30.0 | NVFP4, nightly | |
+|---|---:|---:|---|
+| KV cache pool | 278,927 tok | **474,032 tok** | +70 % |
+| Concurrency at 262,144 | 1.06x | **1.81x** | |
+| Decode step time (p50) | 35.0 ms | 36.9 ms | +5 % |
+| Steps/s | 28.5 | 27.1 | −5 % |
+| Structured tok/s | 89.7 | 90.6 | +1 % |
+| 250K needle | passed (246.7 s, 1,011 tok/s)¹ | **passed** (274.8 s, 912.7 tok/s) | prefill −10 % |
+
+¹ From "Long context" below; 249,450 tokens at k=6, so prefill-only and
+comparable. A second NVFP4 run at k=5 recovered the same passphrase
+(250,414 tokens, 272.2 s).
+
+What this shows:
+
+- **The pool is the win.** 474K tokens holds nearly two full 262K contexts.
+  Steps/s is a few per cent lower at depth 0, which is the price.
+- **The prefill gap is a depth effect.** At ~32.7K tokens NVFP4 prefilled at
+  3,051 tok/s (k=4) and 3,056 tok/s (k=5), against 3,025-3,105 tok/s across the fp8
+  `ttft_sweep` runs of 2026-09-22 to 2026-10-02 (0.30.0 and 0.30.1rc1, k=4/5/6), which is
+  inside their run-to-run spread. The same holds at ~4K (4,093-4,178 against
+  4,172-4,333). The -10 % in the table only shows up at 250K, so whatever costs the time
+  grows with context. Attention taking a larger share of the prefill at depth would fit,
+  but I have not profiled it. Each figure is one prompt per depth, on different builds.
+- **Quality cost is measured.** The [KV-cache quality test](kv-quality-test.md)
+  compares bf16, FP8 and NVFP4 KV on this model: FP8 is indistinguishable from
+  bf16, NVFP4 costs roughly 0.2-0.5 % perplexity (0.002-0.005 nats/token), and the
+  shift does not grow with context depth in that data. It covers one model, one
+  GPU pair and one build, so it is not a general statement about KV quantization.
+- **Correctness at depth held.** The 250K needle passed twice (k=4 and k=5), with
+  no Xid and no container restart. Upstream's own SM120 accuracy evidence is one
+  third-party GSM8K run at short context (0.962 NVFP4, 0.962 FP8).
+- **Step-rate decay at depth looks smaller, not proven.** At k=4, steps/s goes
+  27.1 → 26.2 → 23.6 at 0 / 32K / 131K, which is −13 % at 131K, against −18 % for
+  fp8 in "Decode at depth". Different builds and dates, so treat it as a lead.
+- **Prose tok/s is not comparable between runs.** In the NVFP4 run the prose
+  prompt spent all 800 tokens reasoning; in the fp8 run it spent 202 and then
+  answered. Acceptance moves with content, so only step time and the structured
+  rows are quoted above. Mean acceptance read 2.72 against 2.94 (−7.5 %); that
+  may be content, or NVFP4 rounding in the KV, and this run cannot separate them.
+- **Heat under the 250K prefill:** peak 82 / 81 °C at 43–47 % fan, 128–131 W per
+  card, 93–96 % of samples unthrottled. No fp8 run of the same stage exists to
+  compare against.
+
+**2b. KV offload to host RAM works with NVFP4 KV (2026-10-14/15).**
+vLLM's native CPU offload keeps evicted KV blocks in system RAM, so a session that
+was pushed out of the GPU pool restores in seconds instead of being prefilled again.
+It works on this hybrid (Gated DeltaNet) NVFP4 model, with the NVFP4 KV cache and MTP
+k=4 on. Measured on the same nightly as above.
+
+**What it is for.** A bigger pool (section 2) lets more sessions stay resident on
+the GPU. Offload covers the case where that still isn't enough: when a session
+is evicted from the pool by newer work, its KV blocks go to host RAM instead of
+being thrown away, and coming back to it costs a copy (~2.6 s for 93K tokens)
+instead of a fresh prefill (~50 s). It pays off if you juggle several long
+sessions (agents, subagents, a few chats left open) on one server, and does
+nothing if everything you do fits in the pool anyway. It is not persistence:
+RAM only, so a container restart empties it. It needs spare host RAM (24 GiB
+below) and a little GPU memory for the connector, which is why the pool shrinks
+slightly (below). The recipe at the bottom has it as a commented-out block.
+
+The flags, added to the `command:` list of the recipe:
+
+```yaml
+      - --kv-cache-memory
+      - "4900000000"            # bytes of KV per GPU; see "Sizing" below
+      - --enable-cumem-allocator
+      - --kv-offloading-backend
+      - native
+      - --kv-offloading-size
+      - "24"                    # GiB of host RAM, total
+```
+
+and, at service level, `ulimits: { memlock: -1 }` (see "Pinning").
+
+What was measured (restore tests, `n=1` per row unless noted):
+
+| Prompt | Cold prefill | Restored from offload | Output |
+|---|---:|---:|---|
+| ~46K tokens (pool 72K) | 17.5 s | 1.67 s | byte-identical, 2 of 2 |
+| ~93K tokens (pool 109K) | 49.9 s | 2.63 s | byte-identical |
+| ~93K tokens (pool 423,776) | 49.6 s | 2.6 s | byte-identical |
+
+- **Cost:** the store side was 7-30 ms per 10 s window in normal use, so effectively
+  free. KV is ~20.5 KB per token across both GPUs, so 24 GiB holds roughly 1.26M tokens.
+- **RAM only:** a container restart empties it. Nothing survives a restart.
+- **At 250K:** the needle test passed with offload on (249,823 tokens, correct
+  passphrase), and so did two concurrent ~200K requests (both needles correct,
+  1,064 tok/s aggregate).
+
+**Sizing.** `--kv-cache-memory` skips memory profiling, and the offload connector
+takes GPU memory of its own, so a value that works without it can fail with it.
+`5120000000` passed the 250K needle without offload. With offload it **boots cleanly
+and then OOMs on the first deep prefill** (93K in my test, GPU 1 down to 92 MiB free),
+so a clean start proves nothing: always run a deep prefill before trusting a value. The
+startup log's own suggestion ("--kv-cache-memory=5484572672 to fully utilize gpu memory")
+did the same thing even without offload: started in ~40 s, then CUDA-OOMed on a 32K
+prefill. Do not use it. Gate any value on a 32K prefill first, then the 250K needle.
+
+For reference, `5120000000` is what normal profiling picked at
+`--gpu-memory-utilization 0.94` (pool 471,315 vs 474,032, -0.6 %), and setting it
+directly cut startup from ~2 min to ~40 s.
+
+| `--kv-cache-memory` | KV pool | Concurrency at 262,144 | Free at 250K prefill peak |
+|---:|---:|---:|---|
+| 4,600,000,000 | 423,776 | 1.62x | not recorded |
+| 4,900,000,000 | 450,942 | 1.72x | ~580 MiB per card |
+
+Both passed the 250K needle. The pool is smaller than the 474,032 tokens in the table
+above, which is the no-offload run.
+
+**Gotchas.**
+
+- Any KV connector refuses `expandable_segments` unless `--enable-cumem-allocator` is
+  on. The recipe sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, so you need both.
+- **Pinning.** Docker's default locked-memory limit is 8 MiB, and with it vLLM logs
+  `cudaHostRegister failed (code=1)`: transfers still work, but the offload region
+  stays pageable (unpinned DMA). `ulimits: memlock: -1` fixes that. The restore times
+  above were measured **before** that fix, and the 4.9e9 runs after it. I have not
+  re-measured restore speed pinned.
+- `VLLM_SERVER_DEV_MODE=1` exposes endpoints such as `/reset_prefix_cache` **without
+  the API key** on the listening port. I used it to force evictions in testing; do not
+  leave it on.
+- Needs host RAM: 24 GiB for the offload pool. On a 60 GB machine, about 21 GiB stayed
+  available with the model loaded and offload pinned.
+
+**LMCache did not work.** LMCache 0.5.5 (the version in the nightly image), run as a
+sidecar, booted fine on this model but returned looping garbage on every restore, from
+both its RAM tier and its disk tier. A control run without the connector was correct.
+I suspect it does not handle NVFP4 KV on a hybrid model, but I did not isolate the cause
+and did not report it upstream. Native offload does not have this problem.
+
+**3. The DSpark draft head. TRIED 2026-09-23 and 2026-10-18: it loads on the 0.32.0
+nightly, and it loses to MTP k=4.**
 The checkpoint here is pinned to the last release that includes the MTP head;
 upstream moved to DSpark, published as a separate 1.4 GB drafter repo
 (`Qwen3.8-27B-DSpark-NVFP4`) alongside a checkpoint whose `lm_head` is NVFP4 and
-whose MTP head is gone.
+whose MTP head is gone. DSpark drafts a block **in parallel** (vLLM sets
+`parallel_drafting = True`), so it should not pay MTP's flat ~2.37 ms per draft
+position. The config is `{"method": "dspark", "model": "/drafter",
+"num_speculative_tokens": 7}`, 7 because the drafter's `block_size` is 7 and k
+must divide by it.
 
-Everything looked promising from the outside: vLLM 0.30.0 ships
-`qwen3_dspark.py`, resolves the architecture (`Resolved architecture:
-Qwen3DSparkModel`), accepts `{"method": "dspark", "model": "/drafter",
-"num_speculative_tokens": 7}` — 7 because the drafter's `block_size` is 7 and k
-must divide by it — and DSpark drafts a block **in parallel** (vLLM sets
-`parallel_drafting = True`), so it would not pay MTP's flat ~2.37 ms per draft
-position. The drafter ships no `lm_head` or `embed_tokens`, sharing the
-target's.
+*It did not load on vLLM 0.30.0.* Weight loading died on both workers with
+`RuntimeError: The size of tensor a (128) must match the size of tensor b (256)`,
+a packing mismatch (NVFP4 stores two values per byte). I first blamed the target's
+shared NVFP4 `lm_head` and concluded it needed the SGLang build. **That diagnosis
+was wrong.** On the 0.32.0 nightly the real cause turned up: the drafter's
+`config.json` lists `markov_head*` and `confidence_head*` under
+`quantization_config.ignore`, but vLLM names the layer `model.markov_head.markov_w2`
+and the exclusion match is anchored, so the BF16 head was built as packed NVFP4.
+Changing the two patterns to `*markov_head*` and `*confidence_head*` in the drafter's
+`config.json` (not `hf_quant_config.json`, which vLLM ignores) makes it load.
 
-It dies in weight loading, on both workers:
+*It loses to MTP.* Same harness (`ab-k-test.py`, three repeats per prompt, greedy,
+one prompt set), tok/s with mean acceptance length in brackets. Both ran with KV
+offload on. The DSpark config also set `"draft_sample_method": "probabilistic"`,
+which the MTP config does not have:
 
-    File "vllm/model_executor/models/qwen3_dflash.py", line 693, in load_weights
-    File "vllm/model_executor/layers/vocab_parallel_embedding.py", line 507
-    RuntimeError: The size of tensor a (128) must match the size of tensor b (256)
-                  at non-singleton dimension 1
+| | prose | code | structured | thinking |
+|---|---:|---:|---:|---:|
+| MTP k=4 (this config) | **64.3** (2.48) | **105.3** (4.09) | 112.8 (4.46) | **79.1** (3.05) |
+| DSpark k=7 | 48.5 (1.88) | 98.8 (3.87) | **113.7** (4.56) | 73.8 (2.86) |
+| DSpark k=4 | 50.5 (1.85) | 86.1 (3.18) | 101.6 (3.82) | 72.7 (2.68) |
 
-That is an NVFP4 packing mismatch — two values per byte, so a 256-wide row
-arrives as 128 bytes — on a vocabulary-sized tensor, i.e. the shared NVFP4
-`lm_head`. Not fixable with flags. **The drafter's model card says it requires
-the Qwen3.8 SGLang build, and that is correct**; read the card before planning
-around it (this was learned the expensive way). Note also that
-`restart: unless-stopped` will cycle the container on this failure.
+Absolute numbers are lower than in the decode tables above because this is a
+different, shorter prompt set; read the rows against each other.
 
-Expected trade if it ever does load on vLLM: the weights are 17.91 GB + 1.4 GB
-= 19.31 GB against 18.8 GB here, ~0.5 GB more, which works out at a pool near
-263K — 262,144 would still fit, with the headroom cut from 16,783 to a few
-thousand.
+**How DSpark hurt.** Decode speed is steps/s × accepted tokens per step, and
+DSpark only lost on the second term:
+
+| Compared with MTP k=4 (DSpark k=7) | Steps/s | Acceptance length | tok/s |
+|---|---:|---:|---:|
+| Prose | 25.5 vs 25.7 | 1.88 vs 2.48 (−24 %) | **−25 %** |
+| Code | | 3.87 vs 4.09 (−5 %) | −6 % |
+| Structured | | 4.56 vs 4.46 (+2 %) | +1 % (a tie) |
+| Thinking | | 2.86 vs 3.05 (−6 %) | −7 % |
+
+Steps/s is the mean over all prompts (drafts ÷ wall time), so it is one figure
+for the whole run, not per category.
+
+- **The step rate was not the problem.** A DSpark step costs about the same as an
+  MTP step, so the parallel draft saved nothing visible. Its cost sits in the
+  step rather than in each draft position, which is why k=7 beats k=4 for DSpark
+  (the opposite of MTP, where each extra position costs 2.37 ms).
+- **The draft head was worse at guessing, hardest on prose.** It lands 1.88
+  tokens per step against MTP's 2.48, and the whole prose loss is that gap. Code
+  and thinking give back 5-7 %. Only structured output, which is predictable
+  enough for any drafter, comes out level.
+- **It also costs VRAM.** The weights on each GPU took **9.62 GiB** with DSpark
+  (target without the MTP head plus the 1.4 GB drafter) against **9.03 GiB** with
+  the MTP head: 0.59 GiB less room per card, from the startup logs. The DSpark run
+  used `--kv-cache-memory 3600000000` and `--max-model-len 200000` and got a pool
+  of **219,047 tokens** (1.10× at 200K), against 450,942 tokens at 262,144 for MTP
+  at `4900000000`. Those two settings are not the same, so this does not prove DSpark
+  cannot reach 262K with a larger `--kv-cache-memory`; I did not try it. What it does
+  show is that the drafter's weights come out of the KV budget, on cards where
+  that budget is already tight.
+- **Net:** DSpark is worse on three of four workloads and ties the fourth, so MTP
+  k=4 stays. The one angle not tested is purely structured, tool-call traffic.
 
 ## vLLM recipe (Docker Compose)
 
-Stock vLLM 0.30.0, the operating config, adopted 2026-09-22.
+Stock vLLM 0.32.0 with NVFP4 KV, the operating config. (The fp8 baseline on
+0.30.0, adopted 2026-09-22, is the fallback described below the quick start.)
 
 **Quick start.** You need the NVIDIA driver, Docker with the Compose plugin,
 and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
 ```bash
 # 1. Pull the image. The recipe sets pull_policy: never, so Compose won't pull it for you
-docker pull vllm/vllm-openai:v0.30.0
+docker pull vllm/vllm-openai:v0.32.0
 
 # 2. Get the checkpoint (see "Model" above), or use the --revision variant below
 
@@ -606,6 +825,30 @@ curl -s localhost:8000/v1/chat/completions \
 ```
 
 Change `--api-key` before you expose port 8000 to anything beyond localhost.
+
+**Switching on KV offload.** The recipe below runs NVFP4 KV without offload,
+the measured 474,032-token pool. Offload (see "What would make this faster",
+section 2b) is a commented-out block. In the YAML:
+
+1. Comment out `--gpu_memory_utilization` and `"0.94"`, and uncomment the
+   `--kv-cache-memory` line: it sets KV bytes per GPU directly and skips
+   profiling. Don't use both.
+2. Uncomment the `ulimits:` block (pinned transfers) and the
+   `--enable-cumem-allocator` and `--kv-offloading-*` lines.
+3. `docker compose up -d`, read `GPU KV cache size` in the log (see
+   "Method"), then run a deep prefill (32K, then ~250K) before trusting it.
+   A clean boot proves nothing; a too-high `--kv-cache-memory` OOMs on the
+   first deep request.
+
+To size it for your machine: `--kv-offloading-size` is GiB of host RAM, total,
+so leave room for the OS and the model server. `--kv-cache-memory` is bytes
+per GPU; `4900000000` suits 16 GB cards at 262K, and lower it if a deep
+prefill OOMs. To go back, re-comment the block.
+
+**Falling back to fp8.** Set `--kv-cache-dtype` to `fp8` and
+`--gpu_memory_utilization` to `0.95`. That is the baseline in the tables above
+(278,927-token pool, 1.06x at 262K). It also works on older vLLM, where NVFP4 KV
+does not exist: the fp8 tables were measured on 0.30.0.
 
 **Letting vLLM download the pinned commit instead.** vLLM takes `--revision`,
 so you can pass the Hugging Face repo name and the commit hash and skip the
@@ -633,12 +876,16 @@ here were made with the local-folder mount, not this variant.
 services:
   vllm-qwen38-27b:
     # Image pinned, for reference and to avoid version drift
-    image: vllm/vllm-openai:v0.30.0
+    image: vllm/vllm-openai:v0.32.0
     # Comment this line out if pulling a new version is required.
     pull_policy: never
     container_name: vllm-qwen38-27b
     restart: unless-stopped
     ipc: host
+    # KV offload (optional, see "Switching on NVFP4 KV and KV offload"):
+    # lifts Docker's 8 MiB locked-memory limit so the RAM region can be pinned.
+    #ulimits:
+    #  memlock: -1
     ports:
       - 8000:8000
     volumes:
@@ -674,12 +921,15 @@ services:
       - --disable_custom_all_reduce
       - --api-key
       - api-key
+      - --load-format
+      - ipc_cache
       - --trust-remote-code
+      # nvfp4 needs vLLM >= 0.32.0; fp8 is the fallback (see "Falling back to fp8")
       - --kv-cache-dtype
-      - fp8
-      # 262144 is the project's target, and it FITS on stock fp8:
-      # at gpu-memory-utilization=0.95 with MTP k=4, GPU KV cache size:
-      # 278,927 tokens, maximum concurrency for 262,144 per request: 1.06x
+      - nvfp4
+      # 262144 is the project's target. With nvfp4 at gpu-memory-utilization
+      # 0.94 and MTP k=4: GPU KV cache size 474,032 tokens, 1.81x at 262,144.
+      # (fp8 at 0.95: 278,927 tokens, 1.06x.)
       - --max-model-len
       - "262144"
       # --max-num-seqs 2 since 2026-09-01. Was 1; the comment below is kept
@@ -691,7 +941,8 @@ services:
       - --max-num-seqs
       - "2"
       # PIECEWISE, not FULL_AND_PIECEWISE: the latter was measured and gave
-      # +2.4% steps/s but no tok/s gain, for 3,197 tokens of pool. See gotchas.
+      # +2.4% steps/s but no tok/s gain, for 3,197 tokens of pool (measured at
+      # fp8). See gotchas.
       - --compilation-config
       - '{"cudagraph_mode": "PIECEWISE"}'
       - --mamba-cache-dtype
@@ -699,7 +950,18 @@ services:
       - --mamba-ssm-cache-dtype
       - bfloat16
       - --gpu_memory_utilization
-      - "0.95"
+      - "0.94"
+      # --- KV offload to host RAM: OPTIONAL, off by default ---
+      # Replaces gpu_memory_utilization: comment that
+      # one out and uncomment this block. Also uncomment ulimits (top).
+      # Measured pool: 450,942 tokens. Validate with a 32K prefill, then the 250K needle.
+      #- --kv-cache-memory
+      #- "4900000000"       # bytes of KV per GPU; lower it if a deep prefill OOMs
+      #- --enable-cumem-allocator
+      #- --kv-offloading-backend
+      #- native
+      #- --kv-offloading-size
+      #- "24"               # GiB of host RAM, total
       - --max-num-batched-tokens
       - "4096"
       - --enable-prefix-caching
